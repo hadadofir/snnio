@@ -1,0 +1,6 @@
+snntorch
+tonic
+torch
+torchvision
+numpy
+matplotlib
