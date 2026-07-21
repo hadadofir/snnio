@@ -11,3 +11,22 @@ data/
 checkpoints/
 runs/
 .DS_Store
+
+# RTL sim / Vivado build artifacts
+sim_build/
+*.vcd
+*.fst
+*.fst.hier
+results.xml
+*.jou
+*.log
+.Xil/
+*.xpr
+*.runs/
+*.cache/
+*.sim/
+*.gen/
+*.hw/
+*.ip_user_files/
+webtalk*.log
+vivado*.log

@@ -72,9 +72,9 @@ class FCSNN(nn.Module):
         for t in range(x.shape[1]):     # step through time bins
             x_t  = x[:, t].flatten(1)  # (batch, 2312)
             cur1 = self.fc1(x_t)
-            spk1, _ = self.lif1(cur1)
+            spk1 = self.lif1(cur1)
             cur2 = self.fc2(spk1)
-            spk2, _ = self.lif2(cur2)
+            spk2 = self.lif2(cur2)
             spk_rec.append(spk2)
 
         return torch.stack(spk_rec)     # (T, batch, 10)
