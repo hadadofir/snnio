@@ -6,3 +6,4 @@ numpy
 matplotlib
 cocotb==1.9.2  # pinned: cocotb 2.x's Verilator VPI bridge needs a newer Verilator than Debian apt ships (5.020)
 cocotb-test
+evo
