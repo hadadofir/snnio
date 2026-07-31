@@ -202,14 +202,103 @@ Our 3.81cm lands right next to that independent number. This is a known,
 reproducible pattern, not a bug in this setup — nobody outside the original
 authors seems to reproduce the paper's 1.6cm. Don't chase that number.
 
-## 8. Natural next steps (not done yet)
+## 8. Profiling (perf + REGISTER_TIMES, MH_01_easy)
+
+`orbslam3/run_profile.sh` builds the image with `-fno-omit-frame-pointer
+-g -DREGISTER_TIMES` (ORB-SLAM3's own instrumentation, compiled in but
+zero-cost when unused) and runs `mono_euroc` under `perf record` +
+`time -v`. Output lands in `data/profile_<seq>/`.
+
+**Build gotcha (fixed):** the final ORB-SLAM3 build (the one with `-g`
+added) OOM-killed `cc1plus` on `Optimizer.cc` — the heaviest translation
+unit in the codebase (dense g2o+Eigen template instantiation) — even at
+`-j2`. The Thirdparty libs (DBoW2/g2o/Sophus) compiled fine at `-j2` with
+the same flags; this is specific to that one file's peak memory with
+debug info on. Fixed by dropping just the final build stage to `-j1`.
+
+**Run stats** (3679 frames, 288 KFs, 11407 MPs): 3:28 wall clock, 858MB
+peak RSS, 129% CPU (some tracking/local-mapping thread overlap, not full
+2-core parallelism). Zero loop closures or map merges triggered by this
+sequence — that machinery is untested by this run.
+
+**Per-stage timing** (`ExecMean.txt`, mean±std):
+
+| Tracking (per frame) | ms | Local Mapping (per KF) | ms |
+|---|---|---|---|
+| ORB Extraction | 10.19 ± 2.16 | KF Insertion | 7.61 ± 3.54 |
+| Pose Prediction | 2.11 ± 0.66 | MP Creation | 39.75 ± 13.73 |
+| Track Local Map | 7.27 ± 3.38 | **LBA** | **279.62 ± 251.96** |
+| New KF decision | 0.07 ± 0.05 | KF Culling | 33.62 ± 21.17 |
+| **Total Tracking** | **21.92 ± 5.61** | **Total Local Mapping** | **359.22 ± 274.15** |
+
+LBA ran 399 times (17 aborts) at ~27.7k edges average — a large,
+expensive optimization problem per keyframe.
+
+**perf call-graph** (`perf_report.txt`, % of total samples): confirms
+where cycles actually go inside a run —
+
+| Symbol | Children | Self |
+|---|---|---|
+| `Optimizer::LocalBundleAdjustment` | 37.58% | 0.91% |
+| `g2o::SparseOptimizer::optimize` | 29.49% | 0.00% |
+| `g2o::BlockSolver::solve` (Schur complement) | 12.56% | 4.54% |
+| `g2o::BlockSolver::buildSystem` (Jacobian/Hessian assembly) | 7.73% | 0.87% |
+| `Eigen SimplicialCholesky::factorize_preordered` | 6.73% | **6.67%** |
+| `cv::FAST` | 5.43% | 3.04% |
+
+Most of LBA's 37.58% is orchestration (the optimizer loop itself has
+~0% self-time) wrapping two real compute kernels — block solve and
+block assembly — plus the sparse Cholesky factorization, which alone
+is the single largest non-orchestration hotspot in the entire run,
+bigger than `cv::FAST`.
+
+## 9. RTL/offload scope — revised based on profiling
+
+The original scope precedent (see project history) was: RTL targets the
+**front end only** (FAST/LK/ORB extraction), on the reasoning that
+backend graph optimization (LBA, loop closing) is irregular and a poor
+RTL fit. The profiling above complicates that:
+
+- **Aggregate cost isn't front-end-dominated.** Tracking runs every
+  frame (3679×) at 21.92ms ≈ **~81s** of thread time over the run. Local
+  Mapping runs only per keyframe (288×) but at 359.22ms ≈ **~103s** —
+  comparable to, not dwarfed by, the front end — despite 13x fewer
+  events. Restricting RTL scope to the front end leaves roughly half the
+  system's total work untouched.
+- **LBA isn't monolithically irregular.** The perf breakdown splits it
+  into orchestration (near-zero self-time), two *regular* per-block
+  dense-math kernels (Jacobian/Hessian block assembly, Schur-complement
+  block solve — fixed small block sizes, e.g. 6×6/3×3, one block per
+  camera-point edge), and the sparse Cholesky factorization (irregular
+  fill-in, elimination ordering depends on runtime graph structure).
+
+**Revised scope:** bring the regular per-block BA kernels — Jacobian/
+Hessian block assembly and the Schur-complement block solve — into RTL
+scope alongside FAST/LK/ORB, as a systolic/dataflow target (same style
+as GPU BA accelerators: fixed-shape per-edge dense math, not graph
+traversal). **Still explicitly out of scope**, unchanged from the
+original precedent: sparse Cholesky factorization (data-dependent fill-in/
+ordering), and all graph-topology bookkeeping (covisibility graph, loop
+closing, DBoW2 place recognition, map merging) — genuinely irregular,
+pointer-chasing control flow.
+
+**Known gap in this scope, stated plainly:** sparse Cholesky
+factorization is the single biggest non-orchestration hotspot measured
+(6.67% self) and is *not* being targeted. Even a fully successful RTL
+offload of block assembly + block solve leaves this real bottleneck on
+the CPU. That's an accepted phase-1 limitation, not an oversight — a
+sparse factorization accelerator with data-dependent structure is a
+substantially harder RTL project than fixed-shape block math, and isn't
+ruled in or out here, just deferred.
+
+## 10. Natural next steps (not done yet)
 
 - RPE (relative/drift-rate error) via `evo_rpe euroc ...` — complements APE.
 - Other Machine Hall sequences (MH_02..MH_05) are effectively free to
   pull now, since `machine_hall.zip` is already cached locally.
 - Wrap steps 4-5 into a single script — right now it's manual, and the
   ns→s conversion + evo invocation will get repeated for every sequence.
-- RTL/hardware acceleration phase (per the project roadmap) targets the
-  front-end (FAST/LK/ORB feature extraction) specifically, not backend
-  graph optimization (loop closing, global BA) — those are irregular/
-  graph-structured and poor RTL fits.
+- Scope out the actual block-assembly/block-solve RTL kernel design
+  (data widths, block dimensions, memory access pattern) per the
+  revised scope in §9 — not started, this profiling run only justified
+  the scope change, it didn't design anything yet.
